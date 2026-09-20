@@ -12,7 +12,8 @@ import {
   ArrowUpDown,
   ArrowUp,
   ArrowDown,
-  Filter
+  Filter,
+  Info
 } from "lucide-react";
 
 interface FormSummaryItem {
@@ -28,6 +29,8 @@ interface MasterPlanItem {
   id: number;
   date_plan: string;
   category: string;
+  target: number;
+  actual: number;
 }
 
 export default function KeluargaFormPage() {
@@ -37,31 +40,26 @@ export default function KeluargaFormPage() {
   const [editingId, setEditingId] = useState<number | null>(null);
 
   const [masterCategories, setMasterCategories] = useState<string[]>([]);
+  const [masterPlanData, setMasterPlanData] = useState<MasterPlanItem[]>([]);
 
-  // 1 & 2. State Filter Date Global (Default: Bulan & Tahun Hari Ini)
   const [selectedMonth, setSelectedMonth] = useState<string>(() => {
     const today = new Date();
-    return today.toISOString().substring(0, 7); // Hasil: "YYYY-MM"
+    return today.toISOString().substring(0, 7);
   });
 
-  // State Filter Kategori Dropdown untuk masing-masing jurnal
   const [selectedCategoryPengeluaran, setSelectedCategoryPengeluaran] = useState<string>("");
   const [selectedCategoryPemasukan, setSelectedCategoryPemasukan] = useState<string>("");
 
-  // State General Search untuk masing-masing jurnal
   const [searchPengeluaran, setSearchPengeluaran] = useState<string>("");
   const [searchPemasukan, setSearchPemasukan] = useState<string>("");
 
-  // State Manajemen Sorting (Berdasarkan Tanggal / Jumlah nilai mutasi)
   const [sortPengeluaran, setSortPengeluaran] = useState<{ key: "tanggal" | "jumlah" | null; direction: "asc" | "desc" }>({ key: null, direction: "desc" });
   const [sortPemasukan, setSortPemasukan] = useState<{ key: "tanggal" | "jumlah" | null; direction: "asc" | "desc" }>({ key: null, direction: "desc" });
 
-  // State Manajemen Pagination (Limit 20 baris per halaman)
   const ITEMS_PER_PAGE = 20;
   const [currentPagePengeluaran, setCurrentPagePengeluaran] = useState<number>(1);
   const [currentPagePemasukan, setCurrentPagePemasukan] = useState<number>(1);
 
-  // State untuk Form Modal Internal
   const [tanggal, setTanggal] = useState<string>(() => {
     const today = new Date();
     return today.toISOString().split("T")[0];
@@ -93,16 +91,20 @@ export default function KeluargaFormPage() {
       const result = await response.json();
       if (result.success) {
         const listMaster: MasterPlanItem[] = result.data;
-        const filteredCategories = listMaster
-          .filter((item) => item.date_plan.startsWith(targetMonth))
-          .map((item) => item.category);
+        const filteredMaster = listMaster.filter((item) => item.date_plan.startsWith(targetMonth));
+        
+        setMasterPlanData(filteredMaster);
 
+        const filteredCategories = filteredMaster.map((item) => item.category);
         const uniqueCategories = Array.from(new Set(filteredCategories));
         setMasterCategories(uniqueCategories);
 
-        if (uniqueCategories.length > 0 && !uniqueCategories.includes(kategori)) {
-          setKategori(uniqueCategories[0]);
-        }
+        setKategori((prev) => {
+          if (uniqueCategories.length > 0) {
+            return uniqueCategories.includes(prev) ? prev : uniqueCategories[0];
+          }
+          return "";
+        });
       }
     } catch (error) {
       console.error("Failed to fetch master categories:", error);
@@ -117,7 +119,6 @@ export default function KeluargaFormPage() {
     fetchMasterCategories(tanggal);
   }, [tanggal]);
 
-  // Reset filter kategori jika bulan global berubah
   useEffect(() => {
     setSelectedCategoryPemasukan("");
     setSelectedCategoryPengeluaran("");
@@ -129,6 +130,11 @@ export default function KeluargaFormPage() {
     setTanggal(today);
     setJumlah("");
     setKeterangan("");
+    
+    if (masterCategories.length > 0) {
+      setKategori(masterCategories[0]);
+    }
+    
     setIsModalOpen(true);
   };
 
@@ -231,10 +237,8 @@ export default function KeluargaFormPage() {
     });
   };
 
-  // 3. Filter data berdasarkan Bulan yang dipilih (Selected Date Filter)
   const filteredDataByMonth = data.filter((item) => item.tanggal.startsWith(selectedMonth));
 
-  // Pemisahan awal & sorting default berbasis timestamp
   const rawPemasukan = filteredDataByMonth
     .filter((item) => ["gaji", "dividen"].includes(item.kategori.toLowerCase()))
     .sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
@@ -243,11 +247,9 @@ export default function KeluargaFormPage() {
     .filter((item) => !["gaji", "dividen"].includes(item.kategori.toLowerCase()))
     .sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
 
-  // Mendapatkan daftar kategori unik untuk opsi filter dropdown berdasarkan data bulan ini
   const uniqueCategoriesPemasukan = Array.from(new Set(rawPemasukan.map(item => item.kategori)));
   const uniqueCategoriesPengeluaran = Array.from(new Set(rawPengeluaran.map(item => item.kategori)));
 
-  // Filter tambahan untuk General Search (Kategori & Keterangan)
   const searchFilteredPemasukan = rawPemasukan.filter((item) => {
     const searchLower = searchPemasukan.toLowerCase();
     return (
@@ -264,7 +266,6 @@ export default function KeluargaFormPage() {
     );
   });
 
-  // Filter tambahan berdasarkan Dropdown Kategori Terpilih
   const categoryFilteredPemasukan = searchFilteredPemasukan.filter((item) => {
     if (!selectedCategoryPemasukan) return true;
     return item.kategori === selectedCategoryPemasukan;
@@ -275,9 +276,22 @@ export default function KeluargaFormPage() {
     return item.kategori === selectedCategoryPengeluaran;
   });
 
-  // Integrasi Eksekusi Kriteria Pengurutan Kolom Aktif
   const dataPemasukan = applySorting(categoryFilteredPemasukan, sortPemasukan);
   const dataPengeluaran = applySorting(categoryFilteredPengeluaran, sortPengeluaran);
+
+  // PERBAIKAN: Kalkulasi Actual berdasarkan total data di bulan dan kategori yang sama
+  const selectedMasterPlan = masterPlanData.find(m => m.category === kategori);
+  const targetValue = selectedMasterPlan ? Number(selectedMasterPlan.target || 0) : 0;
+  
+  // Ambil YYYY-MM dari tanggal yang dipilih di form modal
+  const modalSelectedMonth = tanggal.substring(0, 7);
+  
+  // Hitung total actual dari state `data` (tabel jurnal)
+  const calculatedActualValue = data
+    .filter((item) => item.kategori === kategori && item.tanggal.startsWith(modalSelectedMonth))
+    .reduce((sum, item) => sum + Number(item.jumlah || 0), 0);
+
+  const sisaAnggaran = targetValue - calculatedActualValue;
 
   const renderTable = (items: FormSummaryItem[], type: "pemasukan" | "pengeluaran") => {
     const isPemasukan = type === "pemasukan";
@@ -315,7 +329,6 @@ export default function KeluargaFormPage() {
             </div>
             
             <div className="flex flex-wrap items-center gap-2 flex-1 max-w-xl">
-              {/* Input General Search */}
               <div className="relative flex-1 min-w-[180px] max-w-xs">
                 <span className="absolute inset-y-0 left-0 flex items-center pl-2.5 pointer-events-none">
                   <Search className="h-3.5 w-3.5 text-zinc-500" />
@@ -332,7 +345,6 @@ export default function KeluargaFormPage() {
                 />
               </div>
 
-              {/* Filter Dropdown Kategori */}
               <div className="relative min-w-[150px]">
                 <span className="absolute inset-y-0 left-0 flex items-center pl-2.5 pointer-events-none">
                   <Filter className="h-3.5 w-3.5 text-zinc-500" />
@@ -341,7 +353,7 @@ export default function KeluargaFormPage() {
                   value={selectedCategory}
                   onChange={(e) => {
                     setSelectedCategory(e.target.value);
-                    setCurrentPage(1); // reset ke halaman 1 saat filter diubah
+                    setCurrentPage(1);
                   }}
                   className="w-full bg-[#151515] text-zinc-200 text-xs rounded border border-zinc-800 pl-8 pr-6 py-1.5 focus:outline-none focus:border-zinc-700 focus:ring-1 focus:ring-zinc-700 transition-all cursor-pointer appearance-none"
                 >
@@ -517,7 +529,6 @@ export default function KeluargaFormPage() {
     <div className="min-h-screen bg-[#111111] text-[#e2e2e2] p-4 font-sans w-full antialiased">
       <div className="w-full space-y-6 max-w-7xl mx-auto">
         
-        {/* Header & Button Actions */}
         <div className="flex flex-col md:flex-row justify-between items-start md:items-center border-b border-zinc-800 pb-4 gap-4">
           <div>
             <h1 className="text-base font-semibold tracking-wider uppercase text-zinc-100">
@@ -562,7 +573,6 @@ export default function KeluargaFormPage() {
         )}
       </div>
 
-      {/* Pop-up Modal Form */}
       {isModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-[2px] p-4">
           <div className="bg-[#1a1a1a] border border-zinc-800 w-full max-w-sm rounded-lg p-5 shadow-2xl text-xs">
@@ -617,6 +627,35 @@ export default function KeluargaFormPage() {
                     ))
                   )}
                 </select>
+                
+                {/* Info Box Sisa Anggaran */}
+                {selectedMasterPlan ? (
+                  <div className="mt-2 p-2 bg-zinc-800/50 border border-zinc-700/50 rounded flex flex-col gap-1">
+                    <div className="flex items-center gap-1 text-[10px] text-zinc-400 mb-0.5">
+                      <Info className="w-3 h-3" /> Info Master Plan Bulan Ini
+                    </div>
+                    <div className="flex justify-between text-[10px] font-mono">
+                      <span className="text-zinc-400">Target:</span>
+                      <span className="text-zinc-300">{formatRupiah(targetValue)}</span>
+                    </div>
+                    <div className="flex justify-between text-[10px] font-mono">
+                      <span className="text-zinc-400">Actual:</span>
+                      <span className="text-zinc-300">{formatRupiah(calculatedActualValue)}</span>
+                    </div>
+                    <div className="flex justify-between text-[10px] font-mono border-t border-zinc-700/50 pt-1 mt-0.5">
+                      <span className="text-zinc-300 font-semibold">Sisa:</span>
+                      <span className={`font-semibold ${sisaAnggaran >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        {formatRupiah(sisaAnggaran)}
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  kategori && (
+                    <div className="mt-2 p-2 bg-zinc-800/50 border border-zinc-700/50 rounded text-[10px] text-zinc-500 flex items-center gap-1">
+                      <Info className="w-3 h-3" /> Memuat data kalkulasi master plan...
+                    </div>
+                  )
+                )}
               </div>
 
               <div>
