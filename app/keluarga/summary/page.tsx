@@ -1,550 +1,305 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { Trash2, Edit2, Plus, Save, X, Calendar, ArrowDownCircle, ArrowUpCircle, Copy } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { ArrowDownLeft, ArrowUpRight, Copy, Pencil, Plus, RefreshCw, Trash2, X } from "lucide-react";
 
-// Mapping Daftar Kategori untuk Dropdown
-const LIST_KATEGORI = [
-  "Makan",
-  "Keperluan Lain",
-  "Bensin",
-  "Jajan",
-  "Belanja Bulanan",
-  "Kontrakan",
-  "Entertain",
-  "Internet",
-  "Listrik",
-  "IPL",
-  "Laundry",
-  "Keperluan Rumah",
-  "Gaji",
-  "Dividen",
-  "Kudus",
-  "Korea",
-  "Rembang",
-  "Sedekah",
-  "Keperluan Anak",
-  "Investasi",
-  "Pajak"
-];
-
-interface MasterPlan {
-  id?: number;
-  date_plan: string;
-  category: string;
-  target: number;
-  actual?: number;
-  sisa?: number;
+type Plan = { id: number; date_plan: string; category: string; target: number | string; actual?: number | string | null };
+type Transaction = { tanggal: string; kategori: string; jumlah: number | string };
+type PlanView = Plan & { realized: number | null; duplicate: boolean };
+type Draft = { original?: Plan; date: string; category: string; target: string };
+type Sheet = { mode: "edit"; draft: Draft } | { mode: "clone" } | { mode: "delete"; plan: Plan };
+const MASTER = "/api/keluarga_master";
+const JOURNAL = "/api/keluarga_form";
+const panel = "min-w-0 rounded-2xl border border-slate-800 bg-[#111c2c]";
+const field = "min-h-12 w-full min-w-0 rounded-xl border border-slate-700 bg-[#0b1321] px-3 text-base text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-300 disabled:opacity-50";
+const button = "inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-900 px-3 text-sm font-semibold text-slate-100 hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-300 disabled:opacity-40";
+const primary = "inline-flex min-h-12 items-center justify-center gap-2 rounded-xl bg-teal-300 px-4 text-sm font-bold text-slate-950 hover:bg-teal-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-200 disabled:opacity-40";
+const fmtMoney = new Intl.NumberFormat("id-ID", { style: "currency", currency: "IDR", maximumFractionDigits: 2 });
+const fmtMonth = new Intl.DateTimeFormat("id-ID", { month: "long", year: "numeric" });
+const fmtDate = new Intl.DateTimeFormat("id-ID", { day: "numeric", month: "short", year: "numeric" });
+const months = Array.from({ length: 12 }, (_, i) => new Intl.DateTimeFormat("id-ID", { month: "long" }).format(new Date(2024, i, 1)));
+const monthOf = (value: string) => value.slice(0, 7);
+const clean = (value: string) => value.trim().replace(/\s+/g, " ");
+const keyOf = (value: string) => clean(value).toLocaleLowerCase("id-ID");
+const isIncome = (value: string) => ["gaji", "dividen"].includes(keyOf(value));
+const amount = (value: number | string | null | undefined) => Number.isFinite(Number(value)) ? Number(value) : 0;
+const rupiah = (value: number | null) => value === null ? "—" : fmtMoney.format(value);
+const period = (value: string) => fmtMonth.format(new Date(`${value}-01T12:00:00`));
+const dateText = (value: string) => fmtDate.format(new Date(`${value.slice(0, 10)}T12:00:00`));
+const messageOf = (error: unknown) => error instanceof Error ? error.message : "Terjadi kesalahan. Coba lagi.";
+function localDate() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+function lastDay(month: string) {
+  const [year, value] = month.split("-").map(Number);
+  return new Date(year, value, 0).getDate();
+}
+function copyDate(value: string, month: string) {
+  const day = Number(value.slice(8, 10)) || 1;
+  return `${month}-${String(Math.max(1, Math.min(day, lastDay(month)))).padStart(2, "0")}`;
+}
+function plansIn(plans: Plan[], month: string) {
+  return plans.filter((p) => monthOf(p.date_plan) === month).sort((a, b) => b.date_plan.localeCompare(a.date_plan) || b.id - a.id);
+}
+function uniquePlans(plans: Plan[]) {
+  const unique = new Map<string, Plan>();
+  for (const p of plans) if (!unique.has(keyOf(p.category))) unique.set(keyOf(p.category), p);
+  return [...unique.values()];
+}
+function clonePreview(plans: Plan[], source: string, destination: string) {
+  const sourceRows = plansIn(plans, source);
+  const unique = uniquePlans(sourceRows);
+  const exists = new Set(plansIn(plans, destination).map((p) => keyOf(p.category)));
+  return { copy: unique.filter((p) => !exists.has(keyOf(p.category))), skip: unique.filter((p) => exists.has(keyOf(p.category))), duplicateCount: sourceRows.length - unique.length };
+}
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, { cache: "no-store", ...init });
+  const result = await response.json().catch(() => null);
+  if (!response.ok || result?.success !== true) {
+    throw new Error(typeof result?.error === "string" ? result.error : "Permintaan gagal. Coba lagi.");
+  }
+  return result.data as T;
+}
+async function loadPlans(signal?: AbortSignal) {
+  const data = await request<Plan[]>(MASTER, { signal });
+  if (!Array.isArray(data)) throw new Error("Respons Master Plan tidak valid.");
+  return data;
+}
+function writePlan(payload: { id?: number; date_plan: string; category: string; target: number; actual: number }) {
+  return request<Plan>(MASTER, { method: payload.id === undefined ? "POST" : "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
 }
 
-interface TransaksiForm {
-  tanggal: string;
-  kategori: string;
-  jumlah: number;
-}
-
-export default function MasterPlanPage() {
-  // State untuk data master plan dan transaksi form
-  const [plans, setPlans] = useState<MasterPlan[]>([]);
-  const [transaksiList, setTransaksiList] = useState<TransaksiForm[]>([]);
+export default function SummaryPage() {
+  const [month, setMonth] = useState(() => monthOf(localDate()));
+  const [plans, setPlans] = useState<Plan[] | null>(null);
+  const [transactions, setTransactions] = useState<Transaction[] | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [journalError, setJournalError] = useState("");
+  const [reload, setReload] = useState(0);
+  const [sheet, setSheet] = useState<Sheet | null>(null);
+  const [source, setSource] = useState("");
+  const [filter, setFilter] = useState<"all" | "income" | "expense">("all");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [progress, setProgress] = useState("");
+  const [busy, setBusy] = useState(false);
+  const locked = useRef(false);
+  const dialog = useRef<HTMLDialogElement>(null);
 
-  // Filter Bulan (Format: YYYY-MM), default ke bulan berjalan saat ini
-  const [selectedMonth, setSelectedMonth] = useState<string>(() => {
-    const today = new Date();
-    const year = today.getFullYear();
-    const month = String(today.getMonth() + 1).padStart(2, "0");
-    return `${year}-${month}`;
-  });
-
-  // State Form Input
-  const [category, setCategory] = useState("");
-  const [target, setTarget] = useState("");
-  const [datePlan, setDatePlan] = useState(() => {
-    const today = new Date();
-    return today.toISOString().split("T")[0]; // YYYY-MM-DD
-  });
-
-  // State untuk inline editing
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [editCategory, setEditCategory] = useState("");
-  const [editTarget, setEditTarget] = useState("");
-  const [editDatePlan, setEditDatePlan] = useState("");
-
-  // Fetch semua data saat halaman dimuat atau filter bulan berubah
   useEffect(() => {
-    fetchData();
-  }, [selectedMonth]);
-
-  const fetchData = async () => {
+    const controller = new AbortController();
+    const { signal } = controller;
     setLoading(true);
-    try {
-      // 1. Ambil data transaksi dari keluarga_form untuk kalkulasi 'actual'
-      const resForm = await fetch("/api/keluarga_form");
-      const dataForm = await resForm.json();
-      const listTransaksi: TransaksiForm[] = dataForm.success ? dataForm.data : [];
-      setTransaksiList(listTransaksi);
+    setLoadError("");
+    setJournalError("");
+    void Promise.allSettled([
+      loadPlans(signal).then((value) => { if (!signal.aborted) setPlans(value); }).catch(() => { if (!signal.aborted) setLoadError("Master Plan gagal dimuat."); }),
+      request<Transaction[]>(JOURNAL, { signal }).then((value) => {
+        if (!Array.isArray(value)) throw new Error("Invalid journal");
+        if (!signal.aborted) setTransactions(value);
+      }).catch(() => { if (!signal.aborted) setJournalError("Jurnal gagal dimuat. Realisasi sementara tidak tersedia."); }),
+    ]).then(() => { if (!signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [reload]);
 
-      // 2. Ambil data keluarga_master
-      const resMaster = await fetch("/api/keluarga_master");
-      const dataMaster = await resMaster.json();
-      const listMaster: MasterPlan[] = dataMaster.success ? dataMaster.data : [];
+  const open = sheet !== null;
+  useEffect(() => {
+    const el = dialog.current;
+    if (open && el && !el.open) el.showModal();
+    if (!open && el?.open) el.close();
+  }, [open]);
 
-      // Filter master plan berdasarkan bulan yang dipilih (match YYYY-MM)
-      const filteredMaster = listMaster.filter((plan) =>
-        plan.date_plan.startsWith(selectedMonth)
-      );
-
-      // 3. Hitung 'actual' secara dinamis berdasarkan kategori dan bulan di transaksi_form
-      const processedPlans = filteredMaster.map((plan) => {
-        const planMonth = plan.date_plan.substring(0, 7); // Ambil YYYY-MM
-
-        // Jumlahkan pengeluaran/pemasukan yang memiliki kategori dan bulan yang sama
-        const totalActual = listTransaksi
-          .filter(
-            (t) =>
-              t.kategori.toLowerCase() === plan.category.toLowerCase() &&
-              t.tanggal.startsWith(planMonth)
-          )
-          .reduce((sum, item) => sum + Number(item.jumlah), 0);
-
-        const targetVal = Number(plan.target);
-        return {
-          ...plan,
-          actual: totalActual,
-          sisa: targetVal - totalActual,
-        };
-      });
-
-      setPlans(processedPlans);
-    } catch (error) {
-      console.error("Gagal memuat data:", error);
-    } finally {
-      setLoading(false);
+  const availableMonths = useMemo(() => [...new Set((plans ?? []).map((p) => monthOf(p.date_plan)))].sort().reverse(), [plans]);
+  const previousMonths = availableMonths.filter((m) => m < month);
+  const years = useMemo(() => {
+    const year = new Date().getFullYear();
+    return [...new Set([Number(month.slice(0, 4)), ...Array.from({ length: 21 }, (_, i) => year + 5 - i), ...availableMonths.map((m) => Number(m.slice(0, 4)))])].filter((y) => y >= 1900 && y <= 9999).sort((a, b) => b - a);
+  }, [availableMonths, month]);
+  const categoryChoices = useMemo(() => [...new Map((plans ?? []).map((p) => [keyOf(p.category), p.category])).values()].sort((a, b) => a.localeCompare(b, "id")), [plans]);
+  const currentPlans = useMemo(() => plansIn(plans ?? [], month), [plans, month]);
+  const realized = useMemo(() => {
+    if (!transactions || journalError) return null;
+    const map = new Map<string, number>();
+    for (const t of transactions) {
+      if (monthOf(t.tanggal) !== month) continue;
+      const key = keyOf(t.kategori);
+      map.set(key, (map.get(key) ?? 0) + amount(t.jumlah));
     }
-  };
+    return map;
+  }, [transactions, journalError, month]);
+  const records = useMemo(() => {
+    const seen = new Set<string>();
+    return currentPlans.map((p): PlanView => {
+      const key = keyOf(p.category);
+      const duplicate = seen.has(key);
+      seen.add(key);
+      return { ...p, duplicate, realized: !duplicate && realized ? (realized.get(key) ?? 0) : null };
+    });
+  }, [currentPlans, realized]);
+  const preview = clonePreview(plans ?? [], source, month);
+  const disabled = loading || !plans || !!loadError || busy;
+  const draft = sheet?.mode === "edit" ? sheet.draft : null;
+  const year = month.slice(0, 4);
+  const monthNumber = Number(month.slice(5, 7));
 
-  // Handler: Tambah Data Baru (POST)
-  const handleSubmit = async (e: React.FormEvent) => {
+  function show(next: Sheet) { setError(""); setNotice(""); setSheet(next); }
+  function close() { if (!locked.current) { setSheet(null); setError(""); } }
+  function edit(p?: Plan) {
+    const today = localDate();
+    show({ mode: "edit", draft: p ? { original: p, date: p.date_plan.slice(0, 10), category: p.category, target: String(p.target) } : { date: monthOf(today) === month ? today : `${month}-01`, category: "", target: "" } });
+  }
+  function update(patch: Partial<Draft>) { setSheet((old) => old?.mode === "edit" ? { ...old, draft: { ...old.draft, ...patch } } : old); }
+  function begin() {
+    if (locked.current) return false;
+    locked.current = true; setBusy(true); setError(""); setNotice("");
+    return true;
+  }
+  function end() { locked.current = false; setBusy(false); setProgress(""); }
+  async function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!category || !target || !datePlan) return alert("Mohon isi semua field!");
-
+    if (!draft || !begin()) return;
     try {
-      const res = await fetch("/api/keluarga_master", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          date_plan: datePlan,
-          category,
-          target: Number(target),
-          actual: 0, // Nilai default, nantinya terhitung dinamis
-        }),
-      });
-
-      if (res.ok) {
-        setCategory("");
-        setTarget("");
-        fetchData();
-      }
-    } catch (error) {
-      console.error("Gagal menyimpan data:", error);
-    }
-  };
-
-  // Handler: Clone Plan dari Bulan Sebelumnya
-  const handleClonePreviousMonth = async () => {
-    if (!confirm(`Apakah Anda yakin ingin menyalin semua plan dari bulan sebelumnya ke bulan ${selectedMonth}?`)) return;
-    
-    setLoading(true);
+      const category = clean(draft.category);
+      const target = Number(draft.target);
+      if (!draft.date || !category || !draft.target.trim() || !Number.isFinite(target) || target < 0) throw new Error("Isi tanggal, nama kategori, dan target yang valid (minimal Rp0).");
+      const fresh = await loadPlans();
+      setPlans(fresh);
+      const original = draft.original;
+      const changingKey = !original || keyOf(original.category) !== keyOf(category) || monthOf(original.date_plan) !== monthOf(draft.date);
+      if (changingKey && fresh.some((p) => p.id !== original?.id && monthOf(p.date_plan) === monthOf(draft.date) && keyOf(p.category) === keyOf(category))) throw new Error("Kategori tersebut sudah punya plan di bulan ini. Ubah plan yang ada.");
+      const saved = await writePlan({ ...(original ? { id: original.id } : {}), date_plan: draft.date, category, target, actual: amount(fresh.find((p) => p.id === original?.id)?.actual) });
+      setPlans((old) => [saved, ...(old ?? []).filter((p) => p.id !== saved.id)]);
+      setMonth(monthOf(saved.date_plan));
+      setFilter("all");
+      setSheet(null);
+      setNotice(original ? "Plan diperbarui." : "Plan dan kategori disimpan.");
+    } catch (e) { setError(messageOf(e)); }
+    finally { end(); }
+  }
+  async function remove() {
+    if (sheet?.mode !== "delete" || !begin()) return;
     try {
-      // 1. Hitung string bulan sebelumnya (YYYY-MM)
-      const [year, month] = selectedMonth.split("-");
-      const prevDate = new Date(parseInt(year), parseInt(month) - 2, 1);
-      const prevMonthStr = `${prevDate.getFullYear()}-${String(prevDate.getMonth() + 1).padStart(2, "0")}`;
-
-      // 2. Ambil semua data master plan
-      const resMaster = await fetch("/api/keluarga_master");
-      const dataMaster = await resMaster.json();
-      const listMaster: MasterPlan[] = dataMaster.success ? dataMaster.data : [];
-
-      // 3. Filter data yang hanya ada di bulan sebelumnya
-      const prevMonthPlans = listMaster.filter((plan) => plan.date_plan.startsWith(prevMonthStr));
-
-      if (prevMonthPlans.length === 0) {
-        alert(`Tidak ada data plan di bulan ${prevMonthStr} untuk disalin.`);
-        setLoading(false);
-        return;
-      }
-
-      // 4. Lakukan POST untuk setiap plan ke bulan yang dipilih (selectedMonth)
-      const clonePromises = prevMonthPlans.map((plan) => {
-        // Pertahankan tanggal (hari), tapi ubah tahun dan bulannya ke selectedMonth
-        const oldDay = plan.date_plan.split("-")[2] || "01";
-        const newDatePlan = `${selectedMonth}-${oldDay}`;
-
-        return fetch("/api/keluarga_master", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            date_plan: newDatePlan,
-            category: plan.category,
-            target: Number(plan.target),
-            actual: 0,
-          }),
-        });
-      });
-
-      await Promise.all(clonePromises);
-      alert("Berhasil menyalin plan dari bulan sebelumnya!");
-      fetchData(); // Refresh data agar tabel terupdate
-    } catch (error) {
-      console.error("Gagal menyalin data:", error);
-      alert("Terjadi kesalahan saat menyalin data.");
-      setLoading(false);
-    }
-  };
-
-  // Handler: Edit Mode (Aktifkan inline edit)
-  const startEdit = (plan: MasterPlan) => {
-    if (!plan.id) return;
-    setEditingId(plan.id);
-    setEditCategory(plan.category);
-    setEditTarget(plan.target.toString());
-    setEditDatePlan(plan.date_plan);
-  };
-
-  // Handler: Simpan Perubahan (PUT)
-  const handleUpdate = async (id: number) => {
+      await request(`${MASTER}?id=${encodeURIComponent(sheet.plan.id)}`, { method: "DELETE" });
+      setPlans((old) => (old ?? []).filter((p) => p.id !== sheet.plan.id));
+      setSheet(null); setNotice("Plan dihapus. Transaksi jurnal tidak berubah.");
+    } catch (e) { setError(messageOf(e)); }
+    finally { end(); }
+  }
+  async function clone() {
+    if (!source || source >= month || !begin()) return;
     try {
-      const res = await fetch("/api/keluarga_master", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id,
-          date_plan: editDatePlan,
-          category: editCategory,
-          target: Number(editTarget),
-        }),
-      });
-
-      if (res.ok) {
-        setEditingId(null);
-        fetchData();
+      const fresh = await loadPlans();
+      setPlans(fresh);
+      const next = clonePreview(fresh, source, month);
+      // Do not write a different set of rows than the one the user approved.
+      const signature = (list: Plan[]) => JSON.stringify(list.map((p) => [p.id, p.date_plan, p.category, p.target]));
+      if (signature(next.copy) !== signature(preview.copy)) throw new Error("Data plan berubah. Periksa pratinjau terbaru sebelum menyalin.");
+      if (!next.copy.length) throw new Error("Tidak ada kategori baru untuk disalin.");
+      const failures: string[] = [];
+      let done = 0;
+      for (const [index, p] of next.copy.entries()) {
+        setProgress(`Menyalin ${index + 1} dari ${next.copy.length}…`);
+        try {
+          const saved = await writePlan({ date_plan: copyDate(p.date_plan, month), category: clean(p.category), target: amount(p.target), actual: 0 });
+          setPlans((old) => [saved, ...(old ?? []).filter((r) => r.id !== saved.id)]);
+          done++;
+        } catch { failures.push(p.category); }
       }
-    } catch (error) {
-      console.error("Gagal memperbarui data:", error);
-    }
-  };
-
-  // Handler: Hapus Data (DELETE)
-  const handleDelete = async (id: number) => {
-    if (!confirm("Apakah Anda yakin ingin menghapus plan ini?")) return;
-
-    try {
-      const res = await fetch(`/api/keluarga_master?id=${id}`, {
-        method: "DELETE",
-      });
-
-      if (res.ok) {
-        fetchData();
+      if (failures.length) {
+        setError(`${done} berhasil disalin, ${failures.length} belum terkonfirmasi: ${failures.join(", ")}. Ulangi setelah memeriksa pratinjau. Plan yang sudah tersimpan akan dilewati.`);
+      } else {
+        setSheet(null); setFilter("all");
+        setNotice(`${done} plan disalin dari ${period(source)} ke ${period(month)}.${next.skip.length ? ` ${next.skip.length} kategori yang sudah ada dilewati.` : ""}`);
       }
-    } catch (error) {
-      console.error("Gagal menghapus data:", error);
-    }
-  };
+    } catch (e) { setError(messageOf(e)); }
+    finally { end(); }
+  }
 
-  // Helper Formatter Rupiah
-  const formatRupiah = (value: number) => {
-    return new Intl.NumberFormat("id-ID", {
-      style: "currency",
-      currency: "IDR",
-      maximumFractionDigits: 0,
-    }).format(value);
-  };
-
-  // Pemisahan data pemasukan dan pengeluaran secara dinamis
-  const pemasukanPlans = plans.filter(p => ["gaji", "dividen"].includes(p.category.toLowerCase()));
-  const pengeluaranPlans = plans.filter(p => !["gaji", "dividen"].includes(p.category.toLowerCase()));
-
-  // Fungsi untuk menghitung total baris bawah
-  const hitungTotal = (listPlans: MasterPlan[]) => {
-    return listPlans.reduce(
-      (acc, curr) => {
-        acc.target += Number(curr.target || 0);
-        acc.actual += Number(curr.actual || 0);
-        acc.sisa += Number(curr.sisa || 0);
-        return acc;
-      },
-      { target: 0, actual: 0, sisa: 0 }
-    );
-  };
-
-  const totalPemasukan = hitungTotal(pemasukanPlans);
-  const totalPengeluaran = hitungTotal(pengeluaranPlans);
-
-  // Komponen Helper Render Tabel agar tidak menulis ulang kode tabel UI yang sama berkali-kali
-  const renderTableContent = (filteredPlans: MasterPlan[], totalData: { target: number; actual: number; sisa: number }) => {
-    return (
-      <div className="overflow-x-auto">
-        <table className="w-full text-left border-collapse">
-          <thead>
-            <tr className="bg-[#262626] text-gray-400 text-xs font-semibold uppercase tracking-wider border-b border-gray-800">
-              <th className="px-6 py-4">Tanggal</th>
-              <th className="px-6 py-4">Kategori</th>
-              <th className="px-6 py-4">Target</th>
-              <th className="px-6 py-4">Actual (Form)</th>
-              <th className="px-6 py-4">Sisa</th>
-              <th className="px-6 py-4 text-center">Aksi</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-gray-800 text-sm">
-            {filteredPlans.map((plan) => {
-              const isEditing = editingId === plan.id;
-              const sisaNilai = plan.sisa || 0;
-              const isMinus = sisaNilai < 0;
-
-              return (
-                <tr key={plan.id} className="hover:bg-[#222222] transition-colors">
-                  {/* Tanggal */}
-                  <td className="px-6 py-4 whitespace-nowrap">
-                    {isEditing ? (
-                      <input
-                        type="date"
-                        value={editDatePlan}
-                        onChange={(e) => setEditDatePlan(e.target.value)}
-                        className="bg-[#262626] border border-gray-700 rounded px-2 py-1 text-sm scheme-dark focus:outline-none focus:border-emerald-500"
-                      />
-                    ) : (
-                      new Date(plan.date_plan).toLocaleDateString("id-ID", {
-                        day: "numeric",
-                        month: "short",
-                        year: "numeric",
-                      })
-                    )}
-                  </td>
-
-                  {/* Kategori */}
-                  <td className="px-6 py-4 font-medium">
-                    {isEditing ? (
-                      <select
-                        value={editCategory}
-                        onChange={(e) => setEditCategory(e.target.value)}
-                        className="bg-[#262626] border border-gray-700 rounded px-2 py-1 text-sm focus:outline-none focus:border-emerald-500 cursor-pointer text-gray-200"
-                      >
-                        {LIST_KATEGORI.map((kat) => (
-                          <option key={kat} value={kat} className="bg-[#262626]">
-                            {kat}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      plan.category
-                    )}
-                  </td>
-
-                  {/* Target */}
-                  <td className="px-6 py-4">
-                    {isEditing ? (
-                      <input
-                        type="number"
-                        value={editTarget}
-                        onChange={(e) => setEditTarget(e.target.value)}
-                        className="bg-[#262626] border border-gray-700 rounded px-2 py-1 text-sm w-32 focus:outline-none focus:border-emerald-500"
-                      />
-                    ) : (
-                      formatRupiah(plan.target)
-                    )}
-                  </td>
-
-                  {/* Actual */}
-                  <td className="px-6 py-4 text-gray-300">
-                    {formatRupiah(plan.actual || 0)}
-                  </td>
-
-                  {/* Sisa */}
-                  <td className={`px-6 py-4 font-semibold whitespace-nowrap ${isMinus ? "text-red-500" : "text-emerald-500"}`}>
-                    {formatRupiah(sisaNilai)}
-                  </td>
-
-                  {/* Aksi */}
-                  <td className="px-6 py-4 whitespace-nowrap text-center">
-                    {isEditing ? (
-                      <div className="flex justify-center gap-2">
-                        <button
-                          onClick={() => plan.id && handleUpdate(plan.id)}
-                          className="p-1.5 bg-emerald-600/20 text-emerald-400 hover:bg-emerald-600/40 rounded-lg transition-colors"
-                          title="Simpan"
-                        >
-                          <Save className="w-4 h-4" />
-                        </button>
-                        <button
-                          onClick={() => setEditingId(null)}
-                          className="p-1.5 bg-gray-700/40 text-gray-400 hover:bg-gray-700/60 rounded-lg transition-colors"
-                          title="Batal"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="flex justify-center gap-2">
-                        <button
-                          onClick={() => startEdit(plan)}
-                          className="p-1.5 bg-blue-600/10 text-blue-400 hover:bg-blue-600/20 rounded-lg transition-colors"
-                          title="Edit"
-                        >
-                          <Edit2 className="w-4 h-4" />
-                        </button>
-                        <button
-                          onClick={() => plan.id && handleDelete(plan.id)}
-                          className="p-1.5 bg-red-600/10 text-red-400 hover:bg-red-600/20 rounded-lg transition-colors"
-                          title="Hapus"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-          {/* BARIS TOTAL PALING BAWAH */}
-          <tfoot>
-            <tr className="bg-[#262626]/60 border-t-2 border-gray-800 font-bold text-gray-200">
-              <td colSpan={2} className="px-6 py-4 text-left">TOTAL AMOUNT</td>
-              <td className="px-6 py-4 text-emerald-500">{formatRupiah(totalData.target)}</td>
-              <td className="px-6 py-4 text-gray-200">{formatRupiah(totalData.actual)}</td>
-              <td className={`px-6 py-4 ${totalData.sisa < 0 ? "text-red-500" : "text-emerald-500"}`}>
-                {formatRupiah(totalData.sisa)}
-              </td>
-              <td></td>
-            </tr>
-          </tfoot>
-        </table>
+  function actions(p: Plan) {
+    return <div className="flex shrink-0 gap-1"><button type="button" className={`${button} min-w-11 px-0`} title="Ubah plan" aria-label={`Ubah ${p.category}`} disabled={disabled} onClick={() => edit(p)}><Pencil aria-hidden="true" className="h-4 w-4" /></button><button type="button" className={`${button} min-w-11 px-0 text-rose-300`} title="Hapus plan" aria-label={`Hapus ${p.category}`} disabled={disabled} onClick={() => show({ mode: "delete", plan: p })}><Trash2 aria-hidden="true" className="h-4 w-4" /></button></div>;
+  }
+  function group(income: boolean) {
+    const items = records.filter((p) => isIncome(p.category) === income);
+    const counted = items.filter((p) => !p.duplicate);
+    const target = counted.reduce((sum, p) => sum + amount(p.target), 0);
+    const actual = realized ? counted.reduce((sum, p) => sum + (p.realized ?? 0), 0) : null;
+    const difference = actual === null ? null : target - actual;
+    const name = income ? "Pemasukan" : "Pengeluaran";
+    const diffName = income ? "Selisih ke target" : "Sisa anggaran";
+    const tone = (n: number | null) => n === null ? "text-slate-400" : (income ? n > 0 : n < 0) ? "text-amber-300" : "text-teal-200";
+    const Icon = income ? ArrowDownLeft : ArrowUpRight;
+    return <section aria-label={`Plan ${name.toLowerCase()}`} className={panel}>
+      <div className="grid gap-3 p-3 sm:p-5">
+        <h2 className="flex items-center gap-2 text-lg font-bold"><Icon aria-hidden="true" className={`h-5 w-5 ${income ? "text-teal-200" : "text-rose-300"}`} />{name}<span className="ml-auto text-xs font-medium text-slate-400">{counted.length} kategori</span></h2>
+        <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3">{[["Total target", target], ["Realisasi plan", actual], [diffName, difference]].map(([label, value], i) => <div key={label} className={`min-w-0 rounded-xl bg-slate-950/60 p-2.5 ${i === 2 ? "col-span-2 sm:col-span-1" : ""}`}><dt className="text-xs text-slate-400">{label}</dt><dd className={`mt-1 break-words text-sm font-bold tabular-nums ${i === 2 ? tone(value as number | null) : "text-slate-100"}`}>{rupiah(value as number | null)}</dd></div>)}</dl>
       </div>
-    );
-  };
+      {!items.length ? <p className="border-t border-slate-800 p-4 text-sm text-slate-300">Belum ada plan {name.toLowerCase()} pada bulan ini.</p> : <>
+        <ul className="divide-y divide-slate-800 border-t border-slate-800 xl:hidden">{items.map((p) => <li key={p.id} className="grid gap-2 p-3 sm:p-4">
+          <div className="flex items-center justify-between gap-2"><div className="min-w-0"><p className="break-words font-semibold">{p.category}</p><p className="text-xs text-slate-400">{dateText(p.date_plan)} {p.duplicate && "· Duplikat lama"}</p></div>{actions(p)}</div>
+          <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3"><div className="min-w-0"><dt className="text-xs text-slate-400">Target</dt><dd className="break-words text-sm">{rupiah(amount(p.target))}</dd></div><div className="min-w-0"><dt className="text-xs text-slate-400">Realisasi</dt><dd className="break-words text-sm">{rupiah(p.realized)}</dd></div><div className="col-span-2 min-w-0 sm:col-span-1"><dt className="text-xs text-slate-400">{diffName}</dt><dd className={`break-words text-sm font-semibold ${tone(p.realized === null ? null : amount(p.target) - p.realized)}`}>{rupiah(p.realized === null ? null : amount(p.target) - p.realized)}</dd></div></dl>
+        </li>)}</ul>
+        <table className="hidden w-full table-fixed border-t border-slate-800 text-left text-sm xl:table"><caption className="sr-only">Plan {name.toLowerCase()}</caption><thead className="bg-slate-950/70 text-xs text-slate-300"><tr><th scope="col" className="p-3">Kategori</th><th scope="col" className="w-[15%] p-3">Tanggal</th><th scope="col" className="w-[16%] p-3 text-right">Target</th><th scope="col" className="w-[16%] p-3 text-right">Realisasi</th><th scope="col" className="w-[16%] p-3 text-right">{diffName}</th><th scope="col" className="w-28 p-3">Aksi</th></tr></thead><tbody className="divide-y divide-slate-800">{items.map((p) => <tr key={p.id}><td className="break-words p-3 font-semibold">{p.category}{p.duplicate && <span className="block text-xs text-amber-300">Duplikat lama</span>}</td><td className="p-3 text-slate-300">{dateText(p.date_plan)}</td><td className="break-words p-3 text-right">{rupiah(amount(p.target))}</td><td className="break-words p-3 text-right">{rupiah(p.realized)}</td><td className={`break-words p-3 text-right font-semibold ${tone(p.realized === null ? null : amount(p.target) - p.realized)}`}>{rupiah(p.realized === null ? null : amount(p.target) - p.realized)}</td><td className="p-2">{actions(p)}</td></tr>)}</tbody></table>
+      </>}
+    </section>;
+  }
 
-  return (
-    <div className="min-h-screen bg-[#121212] text-gray-100 p-6 md:p-10">
-      <div className="max-w-6xl mx-auto space-y-8">
-        
-        {/* HEADER & FILTER */}
-        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 border-b border-gray-800 pb-5">
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight">Keluarga Master Plan</h1>
-            <p className="text-gray-400 text-sm">Kelola target anggaran bulanan Anda di sini.</p>
-          </div>
-          
-          <div className="flex items-center gap-3 bg-[#1e1e1e] px-4 py-2 rounded-xl border border-gray-800">
-            <Calendar className="w-5 h-5 text-gray-400" />
-            <input
-              type="month"
-              value={selectedMonth}
-              onChange={(e) => setSelectedMonth(e.target.value)}
-              className="bg-transparent text-gray-100 outline-none cursor-pointer scheme-dark"
-            />
-          </div>
+  return <div className="mx-auto grid min-w-0 max-w-7xl gap-4 text-slate-100 sm:gap-5">
+    <header className="rounded-3xl border border-slate-800 bg-gradient-to-br from-[#162a3d] to-[#111c2c] p-4 sm:p-6">
+      <p className="text-xs font-semibold uppercase tracking-widest text-teal-200">Keuangan keluarga</p>
+      <h1 className="mt-1 text-2xl font-bold tracking-tight sm:text-3xl">Ringkasan anggaran</h1>
+      <p className="mt-1 text-sm text-slate-300">Bandingkan target dengan realisasi dari jurnal, lalu siapkan anggaran bulan berikutnya.</p>
+      <div className="mt-4 flex flex-wrap items-end justify-between gap-3">
+        <div className="grid w-full min-w-0 grid-cols-2 gap-2 sm:w-64">
+          <label className="grid min-w-0 gap-1 text-xs text-slate-300">Bulan<select className={field} value={monthNumber} onChange={(e) => { setMonth(`${year}-${String(e.target.value).padStart(2, "0")}`); setNotice(""); }}>{months.map((label, i) => <option key={label} value={i + 1}>{label}</option>)}</select></label>
+          <label className="grid min-w-0 gap-1 text-xs text-slate-300">Tahun<select className={field} value={year} onChange={(e) => { setMonth(`${e.target.value}-${month.slice(5)}`); setNotice(""); }}>{years.map((y) => <option key={y}>{y}</option>)}</select></label>
         </div>
-
-        {/* FORM INPUT CARD */}
-        <div className="bg-[#1e1e1e] border border-gray-800 rounded-2xl p-6 shadow-xl">
-          <h2 className="text-lg font-semibold mb-4 flex items-center gap-2">
-            <Plus className="w-5 h-5 text-emerald-500" /> Tambah Plan Baru
-          </h2>
-          <form onSubmit={handleSubmit} className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
-            <div>
-              <label className="block text-xs font-medium text-gray-400 mb-2">Tanggal Plan</label>
-              <input
-                type="date"
-                value={datePlan}
-                onChange={(e) => setDatePlan(e.target.value)}
-                className="w-full bg-[#262626] border border-gray-700 rounded-xl px-4 py-2.5 text-sm text-gray-200 focus:outline-none focus:border-emerald-500 transition-colors scheme-dark"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-gray-400 mb-2">Kategori</label>
-              <select
-                value={category}
-                onChange={(e) => setCategory(e.target.value)}
-                className="w-full bg-[#262626] border border-gray-700 rounded-xl px-4 py-2.5 text-sm text-gray-200 focus:outline-none focus:border-emerald-500 transition-colors cursor-pointer appearance-none"
-              >
-                <option value="" disabled hidden>Pilih Kategori</option>
-                {LIST_KATEGORI.map((kat) => (
-                  <option key={kat} value={kat} className="bg-[#262626]">
-                    {kat}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-gray-400 mb-2">Target Anggaran (Rp)</label>
-              <input
-                type="number"
-                placeholder="0"
-                value={target}
-                onChange={(e) => setTarget(e.target.value)}
-                className="w-full bg-[#262626] border border-gray-700 rounded-xl px-4 py-2.5 text-sm text-gray-200 placeholder-gray-500 focus:outline-none focus:border-emerald-500 transition-colors"
-              />
-            </div>
-            <button
-              type="submit"
-              className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-medium text-sm px-4 py-2.5 rounded-xl transition-colors flex items-center justify-center gap-2"
-            >
-              Simpan Ke Plan
-            </button>
-          </form>
+        <div className="grid w-full min-w-0 grid-cols-2 gap-2 sm:w-auto">
+          <button type="button" className={primary} disabled={disabled} onClick={() => edit()}><Plus aria-hidden="true" className="h-4 w-4 shrink-0" />Tambah plan</button>
+          <button type="button" className={`${button} min-h-12`} disabled={disabled} onClick={() => { setSource(previousMonths[0] ?? ""); show({ mode: "clone" }); }}><Copy aria-hidden="true" className="h-4 w-4 shrink-0" />Clone plan</button>
         </div>
-
-        {/* UTAMA CONTAINER UNTUK DUA TABEL */}
-        {loading ? (
-          <div className="bg-[#1e1e1e] border border-gray-800 rounded-2xl p-10 text-center text-gray-400 shadow-xl">
-            Memuat data plan...
-          </div>
-        ) : (
-          <div className="space-y-8">
-            
-            {/* 1. TABEL PENGELUARAN (SEKARANG DI ATAS) */}
-            <div className="bg-[#1e1e1e] border border-gray-800 rounded-2xl overflow-hidden shadow-xl">
-              <div className="p-6 border-b border-gray-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="flex items-center gap-2">
-                  <ArrowDownCircle className="w-5 h-5 text-red-500" />
-                  <h2 className="text-lg font-semibold">Daftar Pengeluaran Periode {selectedMonth}</h2>
-                </div>
-                
-                {/* Tombol Clone Plan */}
-                <button
-                  onClick={handleClonePreviousMonth}
-                  className="flex items-center justify-center gap-2 bg-[#262626] hover:bg-gray-700 text-gray-300 text-xs font-medium px-4 py-2 rounded-lg transition-colors border border-gray-700"
-                >
-                  <Copy className="w-4 h-4 text-emerald-500" /> Clone Plan Bulan Lalu
-                </button>
-              </div>
-              
-              {pengeluaranPlans.length === 0 ? (
-                <div className="p-10 text-center text-gray-500">Belum ada plan anggaran pengeluaran di bulan ini.</div>
-              ) : (
-                renderTableContent(pengeluaranPlans, totalPengeluaran)
-              )}
-            </div>
-
-            {/* 2. TABEL PEMASUKAN (SEKARANG DI BAWAH) */}
-            <div className="bg-[#1e1e1e] border border-gray-800 rounded-2xl overflow-hidden shadow-xl">
-              <div className="p-6 border-b border-gray-800 flex items-center gap-2">
-                <ArrowUpCircle className="w-5 h-5 text-emerald-500" />
-                <h2 className="text-lg font-semibold">Daftar Pemasukan Periode {selectedMonth}</h2>
-              </div>
-              {pemasukanPlans.length === 0 ? (
-                <div className="p-10 text-center text-gray-500">Belum ada plan pemasukan (Gaji / Dividen) di bulan ini.</div>
-              ) : (
-                renderTableContent(pemasukanPlans, totalPemasukan)
-              )}
-            </div>
-
-          </div>
-        )}
-
       </div>
-    </div>
-  );
+    </header>
+    {(loadError || journalError) && <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-800 bg-amber-950/40 p-3 text-sm text-amber-100"><p>{loadError} {journalError}</p><button type="button" className={button} disabled={loading || busy} onClick={() => setReload((n) => n + 1)}><RefreshCw aria-hidden="true" className="h-4 w-4" />Muat ulang</button></div>}
+    {notice && <p role="status" className="rounded-xl border border-teal-900 bg-teal-950/60 p-3 text-sm text-teal-100">{notice}</p>}
+    {loading && <p role="status" className={`${panel} p-4 text-sm text-slate-300`}>Memuat Master Plan dan jurnal…</p>}
+    {plans !== null && <>
+      <div className="grid gap-2"><p className="text-sm font-semibold text-slate-300">Periode {period(month)}</p><div role="group" aria-label="Jenis plan" className="grid w-full max-w-sm grid-cols-3 gap-1 rounded-xl bg-slate-950 p-1">{([["all", "Semua"], ["expense", "Pengeluaran"], ["income", "Pemasukan"]] as const).map(([key, text]) => <button key={key} type="button" aria-pressed={filter === key} className={`min-h-11 rounded-lg px-1 text-xs font-semibold sm:text-sm ${filter === key ? "bg-slate-800 text-teal-200" : "text-slate-300"}`} onClick={() => setFilter(key)}>{text}</button>)}</div></div>
+      {records.some((p) => p.duplicate) && <p className="rounded-xl border border-amber-900 bg-amber-950/30 p-3 text-sm text-amber-100">Ada duplikat lama. Ringkasan hanya menghitung plan bertanggal terbaru per kategori; jika tanggal sama, ID terbesar dipakai.</p>}
+      {filter !== "income" && group(false)}
+      {filter !== "expense" && group(true)}
+    </>}
+
+    <dialog ref={dialog} onCancel={(e) => { e.preventDefault(); close(); }} onClick={(e) => { if (e.target === e.currentTarget) close(); }} aria-labelledby="summary-sheet-title" className="fixed inset-x-0 bottom-0 top-auto m-0 max-h-[88dvh] w-full max-w-none overflow-y-auto overscroll-contain rounded-t-3xl border border-slate-700 bg-[#111c2c] p-0 text-slate-100 [color-scheme:dark] backdrop:bg-black/70 sm:inset-0 sm:m-auto sm:max-w-lg sm:rounded-3xl">
+      <div className="p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:p-5">
+        <header className="mb-4 flex items-center justify-between gap-3"><h2 id="summary-sheet-title" className="text-lg font-bold">{sheet?.mode === "clone" ? "Clone plan dari bulan sebelumnya" : sheet?.mode === "delete" ? "Hapus plan?" : draft?.original ? "Ubah plan" : "Tambah plan"}</h2><button type="button" className={`${button} min-w-11 px-0`} disabled={busy} aria-label="Tutup" onClick={close}><X aria-hidden="true" className="h-5 w-5" /></button></header>
+        {error && <p role="alert" className="mb-3 break-words rounded-xl bg-rose-950 p-3 text-sm text-rose-200">{error}</p>}
+        {draft && <form onSubmit={save} className="grid gap-3">
+          <label className="grid min-w-0 gap-1 text-sm">Tanggal plan<input required min="1900-01-01" max="9999-12-31" type="date" className={field} value={draft.date} disabled={busy} onChange={(e) => update({ date: e.target.value })} /></label>
+          <label className="grid gap-1 text-sm">Kategori / Add New Custom<input required maxLength={100} type="text" className={field} value={draft.category} disabled={busy} onChange={(e) => update({ category: e.target.value })} placeholder="Contoh: Dana sekolah" /></label>
+          {categoryChoices.length > 0 && <label className="grid gap-1 text-xs text-slate-300">Pakai kategori yang pernah dibuat (opsional)<select className={field} value="" disabled={busy} onChange={(e) => { if (e.target.value) update({ category: e.target.value }); }}><option value="">Pilih dari riwayat kategori</option>{categoryChoices.map((c) => <option key={keyOf(c)} value={c}>{c}</option>)}</select></label>}
+          <p className="text-xs text-slate-400">Nama baru disimpan saat plan dibuat. Gaji dan Dividen tetap masuk pemasukan; kategori lain masuk pengeluaran.</p>
+          {draft.original && (keyOf(draft.original.category) !== keyOf(draft.category) || monthOf(draft.original.date_plan) !== monthOf(draft.date)) && <p className="text-xs text-amber-200">Mengubah nama atau bulan plan tidak memindahkan transaksi jurnal lama. Realisasi mengikuti kategori dan bulan yang baru.</p>}
+          <label className="grid gap-1 text-sm">Target (Rp)<input required type="number" min="0" step="any" inputMode="decimal" className={field} value={draft.target} disabled={busy} onChange={(e) => update({ target: e.target.value })} placeholder="0" /></label>
+          <div className="grid grid-cols-2 gap-2"><button type="button" className={button} disabled={busy} onClick={close}>Batal</button><button type="submit" className={primary} disabled={busy}>{busy ? "Menyimpan…" : "Simpan plan"}</button></div>
+        </form>}
+        {sheet?.mode === "clone" && <div className="grid gap-3">
+          <p className="text-sm text-slate-300">Tujuan: <strong className="text-slate-100">{period(month)}</strong>. Hanya kategori dan target yang disalin; transaksi tidak ikut.</p>
+          <label className="grid gap-1 text-sm">Bulan sumber<select value={source} disabled={busy || !previousMonths.length} className={field} onChange={(e) => { setSource(e.target.value); setError(""); }}><option value="">Pilih bulan sumber</option>{previousMonths.map((m) => <option key={m} value={m}>{period(m)}</option>)}</select></label>
+          {!previousMonths.length && <p className="text-sm text-slate-400">Belum ada bulan terdahulu yang memiliki plan.</p>}
+          {source && <div className="grid gap-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-sm">
+            <p className="font-semibold text-teal-200">{preview.copy.length} disalin · {preview.skip.length} dilewati</p>
+            <p className="text-xs text-slate-400">Kategori yang sudah ada tidak ditimpa. Jika tanggal asal tidak tersedia, plan memakai hari terakhir di bulan tujuan.</p>
+            {preview.copy.length > 0 && <ul aria-label="Kategori yang akan disalin" className="max-h-40 divide-y divide-slate-800 overflow-y-auto">{preview.copy.map((p) => <li key={p.id} className="flex flex-wrap justify-between gap-x-3 break-words py-2"><span className="min-w-0 break-words">{p.category}</span><span className="text-slate-300">{rupiah(amount(p.target))}</span></li>)}</ul>}
+            {preview.skip.length > 0 && <p className="break-words text-xs text-slate-400">Sudah ada: {preview.skip.map((p) => p.category).join(", ")}</p>}
+            {preview.duplicateCount > 0 && <p className="text-xs text-amber-200">{preview.duplicateCount} duplikat di sumber tidak disalin; plan terbaru per kategori yang dipakai.</p>}
+          </div>}
+          {progress && <p role="status" className="text-sm text-teal-200">{progress}</p>}
+          <div className="grid grid-cols-2 gap-2"><button type="button" className={button} disabled={busy} onClick={close}>Tutup</button><button type="button" className={primary} disabled={busy || !source || !preview.copy.length} onClick={() => void clone()}>{busy ? "Memproses…" : `Salin ${preview.copy.length} plan`}</button></div>
+        </div>}
+        {sheet?.mode === "delete" && <><p className="break-words text-sm text-slate-300">Hapus plan <strong>{sheet.plan.category}</strong> untuk {period(monthOf(sheet.plan.date_plan))}? Transaksi jurnal tidak ikut dihapus.</p><div className="mt-4 grid grid-cols-2 gap-2"><button type="button" className={button} disabled={busy} onClick={close}>Batal</button><button type="button" className="min-h-12 rounded-xl bg-rose-400 px-3 text-sm font-bold text-slate-950 disabled:opacity-40" disabled={busy} onClick={() => void remove()}>{busy ? "Menghapus…" : "Hapus plan"}</button></div></>}
+      </div>
+    </dialog>
+  </div>;
 }
