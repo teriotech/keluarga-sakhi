@@ -21,7 +21,9 @@ function session(request: Request) {
   if ((site && site !== "same-origin" && site !== "none") || (origin && origin !== url.origin)) {
     throw new ApiError(403, "Permintaan lintas origin tidak diizinkan.");
   }
-  if (!process.env.SUPABASE_SERVICE_ROLE_KEY) throw new ApiError(503, "SUPABASE_SERVICE_ROLE_KEY belum dikonfigurasi di server.");
+  if (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.NEXT_PUBLIC_SUPABASE_SECRET_KEY) {
+    throw new ApiError(503, "NEXT_PUBLIC_SUPABASE_URL dan NEXT_PUBLIC_SUPABASE_SECRET_KEY belum dikonfigurasi di .env.");
+  }
   return createServerSupabaseClient();
 }
 function uuid(value: unknown) {
@@ -112,12 +114,26 @@ async function writeDream(request: Request, update: boolean) {
   } catch (error) { return mapError(error); }
 }
 
-async function removeDreamDeposit(request: Request) {
+async function removeDream(request: Request) {
   try {
     sameOrigin(request);
     const db = session(request);
     const params = new URL(request.url).searchParams;
-    const result = await db.from("dream_workspace_deposits").delete().eq("dream_id", uuid(params.get("dreamId"))).eq("id", uuid(params.get("depositId"))).select("id").maybeSingle();
+    const dreamId = uuid(params.get("dreamId"));
+    const depositId = params.get("depositId");
+    if (depositId === null) {
+      // Hapus kategori: pastikan ada, hapus semua setorannya dulu, lalu kategorinya.
+      const goal = await db.from("dream_workspace_goals").select("id").eq("id", dreamId).maybeSingle();
+      if (goal.error) throw goal.error;
+      if (!goal.data) throw new ApiError(404, "Kategori tidak ditemukan.");
+      const deposits = await db.from("dream_workspace_deposits").delete().eq("dream_id", dreamId);
+      if (deposits.error) throw deposits.error;
+      const removed = await db.from("dream_workspace_goals").delete().eq("id", dreamId).select("id").maybeSingle();
+      if (removed.error) throw removed.error;
+      if (!removed.data) throw new ApiError(404, "Kategori tidak ditemukan.");
+      return json({ success: true, data: removed.data });
+    }
+    const result = await db.from("dream_workspace_deposits").delete().eq("dream_id", dreamId).eq("id", uuid(depositId)).select("id").maybeSingle();
     if (result.error) throw result.error;
     if (!result.data) throw new ApiError(404, "Setoran tidak ditemukan.");
     return json({ success: true, data: result.data });
@@ -129,4 +145,4 @@ export const dynamic = "force-dynamic";
 export function GET(request: Request) { return readDream(request); }
 export function POST(request: Request) { return writeDream(request, false); }
 export function PUT(request: Request) { return writeDream(request, true); }
-export function DELETE(request: Request) { return removeDreamDeposit(request); }
+export function DELETE(request: Request) { return removeDream(request); }

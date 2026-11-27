@@ -7,7 +7,7 @@ type Goal = { id: string; category: string; target_rupiah: number | string; save
 type Deposit = { id: string; dream_id: string; deposit_date: string; amount_rupiah: number | string; location: string; note: string | null };
 type PageData<T> = { success: true; data: T[]; page: number; hasMore: boolean };
 type List<T> = { result?: PageData<T>; error?: string; key?: string };
-type Dialog = { mode: "goal"; goal?: Goal } | { mode: "deposit"; goal: Goal } | { mode: "delete"; deposit: Deposit };
+type Dialog = { mode: "goal"; goal?: Goal } | { mode: "deposit"; goal: Goal } | { mode: "delete"; deposit: Deposit } | { mode: "deleteGoal"; goal: Goal };
 const API = "/api/dream";
 const LIMIT = 999_999_999_999;
 const card = "min-w-0 rounded-2xl border border-slate-800 bg-[#111c2c] p-4 sm:p-5";
@@ -56,7 +56,7 @@ export default function DreamListPage() {
   useEffect(() => {
     const c = new AbortController();
     void request<PageData<Goal>>(`${API}?page=${goalPage}`,{signal:c.signal})
-      .then(result => { if (!c.signal.aborted) { setGoals({result,key:goalKey}); setSelected(old => old ? result.data.find(g => g.id === old.id) ?? old : null); } })
+      .then(result => { if (!c.signal.aborted) { if (!result.data.length && goalPage > 1) { setGoalPage(goalPage - 1); return; } setGoals({result,key:goalKey}); setSelected(old => old ? result.data.find(g => g.id === old.id) ?? old : null); } })
       .catch(error => { if (!c.signal.aborted) setGoals({error:msg(error),key:goalKey}); });
     return () => c.abort();
   },[goalPage,goalKey]);
@@ -86,10 +86,15 @@ export default function DreamListPage() {
     if (!modal || locked.current) return;
     locked.current=true;setBusy(true);setFormError("");setNotice("");
     try {
-      if(modal.mode === "delete"){
-        const query = new URLSearchParams({dreamId:modal.deposit.dream_id,depositId:modal.deposit.id});
+      if(modal.mode === "delete" || modal.mode === "deleteGoal"){
+        const query = modal.mode === "delete"
+          ? new URLSearchParams({dreamId:modal.deposit.dream_id,depositId:modal.deposit.id})
+          : new URLSearchParams({dreamId:modal.goal.id});
         await request(`${API}?${query}`,{method:"DELETE"});
-        setNotice("Catatan setoran dihapus. Total tabungan dihitung ulang.");
+        if(modal.mode === "deleteGoal"){
+          if(selectedId===modal.goal.id)setSelected(null);
+          setNotice(`Kategori "${modal.goal.category}" dan seluruh catatan setorannya dihapus.`);
+        }else setNotice("Catatan setoran dihapus. Total tabungan dihitung ulang.");
       } else {
         if(!e) return;
         const form=new FormData(e.currentTarget);
@@ -129,7 +134,7 @@ export default function DreamListPage() {
           <div className="mt-3 flex flex-wrap items-baseline justify-between gap-2 text-xs text-slate-300"><span>{BigInt(goal.deposit_count).toLocaleString("id-ID")} setoran</span><strong aria-hidden="true" className="text-teal-200">{numberFmt.format(p.percent)}%</strong></div>
           <progress aria-label={`Progres ${goal.category}`} aria-valuetext={`${numberFmt.format(p.percent)} persen`} value={Math.min(100,p.percent)} max={100} className="mt-1 h-2 w-full accent-teal-300"/>
           {p.excess>BigInt(0)&&<p className="mt-1 text-xs text-teal-200">Melebihi target {money(p.excess)}</p>}
-          <div className="mt-3 flex flex-wrap gap-2"><button type="button" className={primary} onClick={()=>show({mode:"deposit",goal})}><Wallet aria-hidden="true" className="h-4 w-4"/>Catat setoran</button><button type="button" className={button} aria-pressed={selectedId===goal.id} onClick={()=>view(goal)}>Riwayat</button><button type="button" className={button} onClick={()=>show({mode:"goal",goal})}>Ubah</button></div>
+          <div className="mt-3 flex flex-wrap gap-2"><button type="button" className={primary} onClick={()=>show({mode:"deposit",goal})}><Wallet aria-hidden="true" className="h-4 w-4"/>Catat setoran</button><button type="button" className={button} aria-pressed={selectedId===goal.id} onClick={()=>view(goal)}>Riwayat</button><button type="button" className={button} onClick={()=>show({mode:"goal",goal})}>Ubah</button><button type="button" className={`${button} text-rose-200`} onClick={()=>show({mode:"deleteGoal",goal})}>Hapus</button></div>
         </article>;
       })}</section>}
       <Pager page={goalPage} more={activeGoals.hasMore} change={p=>{setSelected(null);setGoalPage(p);}}/>
@@ -144,9 +149,9 @@ export default function DreamListPage() {
     </section>}
     <dialog ref={dialog} onCancel={e=>{e.preventDefault();close();}} onClick={e=>{if(e.target===e.currentTarget)close();}} aria-labelledby="dream-dialog-title" className="fixed inset-x-0 bottom-0 top-auto m-0 max-h-[88dvh] w-full max-w-none overflow-y-auto overscroll-contain rounded-t-3xl border border-slate-700 bg-[#111c2c] p-0 text-slate-100 backdrop:bg-black/70 sm:inset-0 sm:m-auto sm:max-w-lg sm:rounded-3xl">
       <div className="p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:p-5">
-        <div className="mb-3 flex items-center justify-between gap-2"><h2 id="dream-dialog-title" className="text-lg font-bold">{modal?.mode==="goal"?(modal.goal?"Ubah kategori":"Kategori baru"):modal?.mode==="deposit"?"Catat setoran":"Hapus catatan setoran?"}</h2><button type="button" className={`${button} min-w-11 px-0`} aria-label="Tutup" disabled={busy} onClick={close}><X aria-hidden="true" className="h-5 w-5"/></button></div>
+        <div className="mb-3 flex items-center justify-between gap-2"><h2 id="dream-dialog-title" className="text-lg font-bold">{modal?.mode==="goal"?(modal.goal?"Ubah kategori":"Kategori baru"):modal?.mode==="deposit"?"Catat setoran":modal?.mode==="deleteGoal"?"Hapus kategori?":"Hapus catatan setoran?"}</h2><button type="button" className={`${button} min-w-11 px-0`} aria-label="Tutup" disabled={busy} onClick={close}><X aria-hidden="true" className="h-5 w-5"/></button></div>
         {formError&&<p role="alert" className="mb-3 rounded-xl bg-rose-950 p-3 text-sm text-rose-100">{formError}</p>}
-        {modal?.mode==="delete"?<div className="grid gap-3"><p className="break-words text-sm text-slate-300">Setoran {money(modal.deposit.amount_rupiah)} di {modal.deposit.location} akan dihapus dari catatan dan tidak lagi masuk total. Ini tidak menarik dana dari rekening.</p><div className="grid grid-cols-2 gap-2"><button type="button" className={button} disabled={busy} onClick={close}>Batal</button><button type="button" className="min-h-12 rounded-xl bg-rose-400 px-2 text-sm font-bold text-slate-950 disabled:opacity-40" disabled={busy} onClick={()=>void mutate()}>{busy?"Menghapus…":"Ya, hapus"}</button></div></div>:modal&&<form key={formId} onSubmit={mutate} className="grid gap-3"><fieldset disabled={busy} className="grid min-w-0 gap-3">
+        {modal?.mode==="delete"||modal?.mode==="deleteGoal"?<div className="grid gap-3"><p className="break-words text-sm text-slate-300">{modal.mode==="delete"?<>Setoran {money(modal.deposit.amount_rupiah)} di {modal.deposit.location} akan dihapus dari catatan dan tidak lagi masuk total. Ini tidak menarik dana dari rekening.</>:<>Kategori <strong>{modal.goal.category}</strong> ({BigInt(modal.goal.deposit_count).toLocaleString("id-ID")} setoran, terkumpul {money(modal.goal.saved_rupiah)}) akan dihapus beserta seluruh catatan setorannya. Tindakan ini tidak dapat dibatalkan dan tidak menarik dana dari rekening.</>}</p><div className="grid grid-cols-2 gap-2"><button type="button" className={button} disabled={busy} onClick={close}>Batal</button><button type="button" className="min-h-12 rounded-xl bg-rose-400 px-2 text-sm font-bold text-slate-950 disabled:opacity-40" disabled={busy} onClick={()=>void mutate()}>{busy?"Menghapus…":"Ya, hapus"}</button></div></div>:modal&&<form key={formId} onSubmit={mutate} className="grid gap-3"><fieldset disabled={busy} className="grid min-w-0 gap-3">
           {modal.mode==="goal"?<label className="grid gap-1 text-sm">Nama kategori<input name="category" required maxLength={100} className={field} defaultValue={modal.goal?.category??""} placeholder="Contoh: Dana sekolah"/></label>:<><p className="break-words text-sm text-teal-200">Tujuan: {modal.goal.category}</p><label className="grid min-w-0 gap-1 text-sm">Tanggal setoran<input name="depositDate" required type="date" min="1900-01-01" max="9999-12-31" className={field} defaultValue={dateToday()}/></label></>}
           <label className="grid gap-1 text-sm">{modal.mode==="goal"?"Target (Rp)":"Nominal setoran (Rp)"}<input name="amount" type="number" inputMode="numeric" required min={1} max={LIMIT} step={1} className={field} placeholder="Contoh: 500000" defaultValue={modal.mode==="goal"?modal.goal?.target_rupiah:undefined}/></label>
           {modal.mode==="deposit"&&<><label className="grid gap-1 text-sm">Lokasi menabung<input name="location" required maxLength={100} className={field} placeholder="Contoh: Bibit, saham, GoPay, BCA"/></label><label className="grid gap-1 text-sm">Memo (opsional)<textarea name="note" rows={2} maxLength={500} className={`${field} py-2`} placeholder="Contoh: Setoran bulan ini"/></label></>}
