@@ -25,10 +25,8 @@ function progress(goal: Goal) {
   const reached = saved >= target;
   return { reached, remaining: reached ? BigInt(0) : target - saved, excess: reached ? saved - target : BigInt(0), percent: Number(saved * BigInt(1000) / target) / 10 };
 }
-async function request<T>(access: string, url: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers);
-  headers.set("x-dream-access", access);
-  const response = await fetch(url, { cache: "no-store", ...init, headers });
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, { cache: "no-store", ...init });
   const payload = await response.json().catch(() => null);
   if (!response.ok || payload?.success !== true) throw new Error(typeof payload?.error === "string" ? payload.error : "Permintaan gagal. Coba lagi.");
   return payload as T;
@@ -39,7 +37,6 @@ function Pager({page, more, change}:{page:number;more:boolean;change:(page:numbe
 }
 
 export default function DreamListPage() {
-  const [access,setAccess] = useState("");
   const [goalPage,setGoalPage] = useState(1), [historyPage,setHistoryPage] = useState(1), [reload,setReload] = useState(0);
   const [goals,setGoals] = useState<List<Goal>>({}), [history,setHistory] = useState<List<Deposit>>({});
   const [selected,setSelected] = useState<Goal|null>(null);
@@ -57,22 +54,21 @@ export default function DreamListPage() {
   const open = !!modal;
 
   useEffect(() => {
-    if (!access) return;
     const c = new AbortController();
-    void request<PageData<Goal>>(access, `${API}?page=${goalPage}`,{signal:c.signal})
+    void request<PageData<Goal>>(`${API}?page=${goalPage}`,{signal:c.signal})
       .then(result => { if (!c.signal.aborted) { setGoals({result,key:goalKey}); setSelected(old => old ? result.data.find(g => g.id === old.id) ?? old : null); } })
       .catch(error => { if (!c.signal.aborted) setGoals({error:msg(error),key:goalKey}); });
     return () => c.abort();
-  },[access,goalPage,goalKey]);
+  },[goalPage,goalKey]);
   useEffect(() => {
-    if (!access || !selectedId) return;
+    if (!selectedId) return;
     const c = new AbortController();
     const query = new URLSearchParams({dreamId:selectedId,page:String(historyPage)});
-    void request<PageData<Deposit>>(access, `${API}?${query}`,{signal:c.signal})
+    void request<PageData<Deposit>>(`${API}?${query}`,{signal:c.signal})
       .then(result=>{if(!c.signal.aborted){if(!result.data.length&&historyPage>1)setHistoryPage(historyPage-1);else setHistory({result,key:historyKey});}})
       .catch(error=>{if(!c.signal.aborted)setHistory({error:msg(error),key:historyKey});});
     return () => c.abort();
-  },[access,selectedId,historyPage,historyKey]);
+  },[selectedId,historyPage,historyKey]);
   useEffect(() => {
     const el = dialog.current;
     if (open && el && !el.open) el.showModal();
@@ -92,7 +88,7 @@ export default function DreamListPage() {
     try {
       if(modal.mode === "delete"){
         const query = new URLSearchParams({dreamId:modal.deposit.dream_id,depositId:modal.deposit.id});
-        await request(access, `${API}?${query}`,{method:"DELETE"});
+        await request(`${API}?${query}`,{method:"DELETE"});
         setNotice("Catatan setoran dihapus. Total tabungan dihitung ulang.");
       } else {
         if(!e) return;
@@ -102,12 +98,12 @@ export default function DreamListPage() {
         if(!Number.isSafeInteger(amount)||amount<1||amount>LIMIT)throw new Error("Isi nominal Rupiah bulat dari Rp1 sampai Rp999.999.999.999.");
         if(modal.mode === "goal"){
           const category=value("category");if(!category)throw new Error("Nama kategori wajib diisi.");
-          await request(access, API,{method:modal.goal?"PUT":"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({type:"goal",id:modal.goal?.id,category,targetRupiah:amount})});
+          await request(API,{method:modal.goal?"PUT":"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({type:"goal",id:modal.goal?.id,category,targetRupiah:amount})});
           if(!modal.goal){setGoalPage(1);setSelected(null);}
           setNotice(modal.goal?"Kategori dan target diperbarui.":"Kategori baru dibuat.");
         }else{
           const location=value("location");if(!location)throw new Error("Lokasi menabung wajib diisi.");
-          await request(access, API,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({type:"deposit",dreamId:modal.goal.id,depositDate:value("depositDate"),amountRupiah:amount,location,note:value("note")})});
+          await request(API,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({type:"deposit",dreamId:modal.goal.id,depositDate:value("depositDate"),amountRupiah:amount,location,note:value("note")})});
           setSelected(modal.goal);setHistoryPage(1);setNotice(`Setoran ${money(amount)} berhasil dicatat.`);
         }
       }
@@ -117,28 +113,14 @@ export default function DreamListPage() {
   }
   const formId=modal?.mode==="goal"?`goal:${modal.goal?.id??"new"}`:modal?.mode==="deposit"?`deposit:${modal.goal.id}`:"none";
 
-  function lockWorkspace() {
-    setAccess(""); setGoals({}); setHistory({}); setSelected(null); setModal(null);
-    setGoalPage(1); setHistoryPage(1); setNotice("");
-  }
-  if (!access) return <section className={`${card} mx-auto w-full max-w-md text-slate-100`}>
-    <h1 className="text-xl font-bold">Buka Dream List</h1>
-    <p className="mt-1 text-sm text-slate-300">Masukkan kode akses keluarga. Kode tidak disimpan di browser setelah halaman ditutup atau dimuat ulang.</p>
-    <form className="mt-4 grid gap-3" onSubmit={e=>{e.preventDefault(); const f=new FormData(e.currentTarget); const v=String(f.get("access")??"").trim(); if(v)setAccess(v);}}>
-      <label className="grid gap-1 text-sm">Kode akses<input name="access" type="password" required maxLength={512} autoComplete="off" className={field}/></label>
-      <button className={primary} type="submit">Buka Dream List</button>
-    </form>
-  </section>;
-
   return <div className="grid w-full min-w-0 gap-4 text-slate-100">
     <header className="rounded-3xl border border-slate-800 bg-gradient-to-br from-[#162a3d] to-[#111c2c] p-4 sm:p-6">
       <p className="text-xs font-semibold uppercase tracking-widest text-teal-200">Keuangan keluarga</p>
       <div className="mt-1 flex flex-wrap items-center justify-between gap-3"><div className="min-w-0"><h1 className="flex items-center gap-2 text-2xl font-bold sm:text-3xl"><Target aria-hidden="true" className="h-6 w-6"/>Dream List</h1><p className="mt-1 text-sm text-slate-300">Tentukan target, lalu catat setoran per tujuan dan lokasi penyimpanan.</p></div><button type="button" className={`${primary} w-full sm:w-auto`} disabled={!activeGoals} onClick={()=>show({mode:"goal"})}><Plus aria-hidden="true" className="h-4 w-4"/>Kategori baru</button></div>
-      <button type="button" className={`${button} mt-2`} onClick={lockWorkspace}>Kunci Dream List</button>
       <p className="mt-2 text-xs text-slate-400">Setoran ini adalah pencatatan manual. Tidak ada transfer, perubahan saldo Tutup Buku, atau entri Jurnal otomatis.</p>
     </header>
     {notice&&<p role="status" className="rounded-xl bg-teal-950 p-3 text-sm text-teal-100">{notice}</p>}
-    {goalsError ? <div role="alert" className={`${card} grid gap-2`}><p className="text-sm text-amber-200">{goalsError}</p><button type="button" className={`${button} justify-self-start`} onClick={lockWorkspace}>Masukkan kode lagi</button></div> : !activeGoals ? <p role="status" className={card}>Memuat kategori…</p> : <>
+    {goalsError ? <div role="alert" className={`${card} grid gap-2`}><p className="text-sm text-amber-200">{goalsError}</p><button type="button" className={`${button} justify-self-start`} onClick={()=>setReload(v=>v+1)}>Coba lagi</button></div> : !activeGoals ? <p role="status" className={card}>Memuat kategori…</p> : <>
       {activeGoals.data.length===0 ? <p className={card}>{goalPage===1?"Belum ada kategori. Pilih Kategori baru untuk memulai.":"Belum ada kategori di halaman ini."}</p> : <section aria-label="Target dan progres tabungan" className="grid min-w-0 gap-3 xl:grid-cols-2 2xl:grid-cols-3">{activeGoals.data.map(goal=>{
         const p=progress(goal);
         return <article className={card} key={goal.id}>

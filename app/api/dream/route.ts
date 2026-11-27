@@ -1,4 +1,3 @@
-import { createHash, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import { createServerSupabaseClient } from "@/app/lib/supabase";
 
@@ -11,11 +10,17 @@ class ApiError extends Error { constructor(public status: number, message: strin
 const json = (body: object, status = 200) => NextResponse.json(body, { status, headers: { "Cache-Control": "private, no-store" } });
 
 function session(request: Request) {
-  const expected = process.env.DREAM_LIST_ACCESS_CODE;
-  if (!expected || expected.length < 24) throw new ApiError(503, "DREAM_LIST_ACCESS_CODE belum dikonfigurasi (minimal 24 karakter).");
-  const supplied = request.headers.get("x-dream-access") ?? "";
-  const hash = (value: string) => createHash("sha256").update(value).digest();
-  if (!supplied || supplied.length > 512 || !timingSafeEqual(hash(supplied), hash(expected))) throw new ApiError(401, "Kode akses Dream List tidak valid.");
+  const url = new URL(request.url);
+  const localHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
+  // Bind Next.js to 127.0.0.1; URL checks are not a network boundary.
+  if (process.env.NODE_ENV !== "development" || !localHosts.has(url.hostname)) {
+    throw new ApiError(403, "Dream List tanpa kode hanya tersedia di server development lokal.");
+  }
+  const site = request.headers.get("sec-fetch-site");
+  const origin = request.headers.get("origin");
+  if ((site && site !== "same-origin" && site !== "none") || (origin && origin !== url.origin)) {
+    throw new ApiError(403, "Permintaan lintas origin tidak diizinkan.");
+  }
   if (!process.env.SUPABASE_SERVICE_ROLE_KEY) throw new ApiError(503, "SUPABASE_SERVICE_ROLE_KEY belum dikonfigurasi di server.");
   return createServerSupabaseClient();
 }
