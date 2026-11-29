@@ -6,19 +6,39 @@ const SIZE = 20;
 const UUID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 const goalCols = "id,category,target_rupiah,created_at";
 const depositCols = "id,dream_id,deposit_date,amount_rupiah,location,note,created_at";
+type BalanceRow = { id: string; category: string; target_rupiah: number | string; saved_rupiah: string; deposit_count: string; created_at: string };
+const SORTS = new Set(["newest", "target-desc", "target-asc", "remaining-desc", "remaining-asc"]);
 class ApiError extends Error { constructor(public status: number, message: string) { super(message); } }
 const json = (body: object, status = 200) => NextResponse.json(body, { status, headers: { "Cache-Control": "private, no-store" } });
 
+function allowedOrigin(request: Request) {
+  const origin = request.headers.get("origin");
+  if (!origin) return null;
+  const configured = (process.env.DREAM_ALLOWED_ORIGINS ?? "")
+    .split(",")
+    .map((value) => value.trim().replace(/\/$/, ""))
+    .filter(Boolean);
+  return origin === new URL(request.url).origin || configured.includes(origin) ? origin : null;
+}
+function withCors(response: Response, request: Request) {
+  const origin = allowedOrigin(request);
+  if (!origin) return response;
+  const headers = new Headers(response.headers);
+  headers.set("Access-Control-Allow-Origin", origin);
+  headers.append("Vary", "Origin");
+  headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+  headers.set("Access-Control-Allow-Headers", "Content-Type");
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
 function session(request: Request) {
   const url = new URL(request.url);
-  const localHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
-  // Bind Next.js to 127.0.0.1; URL checks are not a network boundary.
-  if (process.env.NODE_ENV !== "development" || !localHosts.has(url.hostname)) {
-    throw new ApiError(403, "Dream List tanpa kode hanya tersedia di server development lokal.");
-  }
+  // Validasi origin dan kunci Supabase; tidak ada batasan development lokal.
   const site = request.headers.get("sec-fetch-site");
   const origin = request.headers.get("origin");
-  if ((site && site !== "same-origin" && site !== "none") || (origin && origin !== url.origin)) {
+  const allowed = allowedOrigin(request);
+  // Browser yang sama-origin tetap boleh walau host di belakang proxy berbeda dari url.origin.
+  const sameSite = !site || site === "same-origin" || site === "none";
+  if (!allowed && !sameSite && (!origin || origin !== url.origin)) {
     throw new ApiError(403, "Permintaan lintas origin tidak diizinkan.");
   }
   if (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.NEXT_PUBLIC_SUPABASE_SECRET_KEY) {
@@ -81,9 +101,37 @@ async function readDream(request: Request) {
       if (result.error) throw result.error;
       return json({ success: true, data: result.data.slice(0, SIZE), page, hasMore: result.data.length > SIZE });
     }
-    const result = await db.rpc("dream_workspace_balances").order("created_at", { ascending: false }).order("id", { ascending: false }).range(start, start + SIZE);
+    const sort = params.get("sort") ?? "newest";
+    if (!SORTS.has(sort)) throw new ApiError(400, "Urutan tidak valid.");
+    const result = await db.rpc("dream_workspace_balances").range(0, 9999);
     if (result.error) throw result.error;
-    return json({ success: true, data: result.data.slice(0, SIZE), page, hasMore: result.data.length > SIZE });
+    const rows = (result.data ?? []) as BalanceRow[];
+    const big = (value: number | string) => BigInt(value);
+    const remaining = (row: BalanceRow) => {
+      const target = big(row.target_rupiah), saved = big(row.saved_rupiah);
+      return saved >= target ? BigInt(0) : target - saved;
+    };
+    const compare = (a: bigint, b: bigint) => a > b ? 1 : a < b ? -1 : 0;
+    rows.sort((a, b) => {
+      const tie = a.id.localeCompare(b.id);
+      if (sort === "target-desc") return compare(big(b.target_rupiah), big(a.target_rupiah)) || tie;
+      if (sort === "target-asc") return compare(big(a.target_rupiah), big(b.target_rupiah)) || tie;
+      if (sort === "remaining-desc") return compare(remaining(b), remaining(a)) || tie;
+      if (sort === "remaining-asc") return compare(remaining(a), remaining(b)) || tie;
+      return String(b.created_at).localeCompare(String(a.created_at)) || tie;
+    });
+    let target = BigInt(0), saved = BigInt(0);
+    for (const row of rows) {
+      target += big(row.target_rupiah);
+      saved += big(row.saved_rupiah);
+    }
+    return json({
+      success: true,
+      data: rows.slice(start, start + SIZE),
+      page,
+      hasMore: rows.length > start + SIZE,
+      summary: { target: target.toString(), saved: saved.toString(), remaining: (saved >= target ? BigInt(0) : target - saved).toString() },
+    });
   } catch (error) { return mapError(error); }
 }
 
@@ -142,7 +190,8 @@ async function removeDream(request: Request) {
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export function GET(request: Request) { return readDream(request); }
-export function POST(request: Request) { return writeDream(request, false); }
-export function PUT(request: Request) { return writeDream(request, true); }
-export function DELETE(request: Request) { return removeDream(request); }
+export async function GET(request: Request) { return withCors(await readDream(request), request); }
+export async function POST(request: Request) { return withCors(await writeDream(request, false), request); }
+export async function PUT(request: Request) { return withCors(await writeDream(request, true), request); }
+export async function DELETE(request: Request) { return withCors(await removeDream(request), request); }
+export function OPTIONS(request: Request) { return withCors(new Response(null, { status: 204 }), request); }
